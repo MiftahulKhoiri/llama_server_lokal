@@ -65,6 +65,28 @@ confirm() {
   [[ $ans =~ ^[YyIi] ]]
 }
 
+# abs_path PATH -> path absolut (~ dibuka; path relatif dianggap dari folder home)
+abs_path() {
+  local p=${1/#\~/$HOME}
+  [[ $p == /* ]] || p="$HOME/$p"
+  realpath -m "$p"
+}
+
+# ask_dir "Pertanyaan" default -> folder absolut, tidak boleh di dalam folder repo ini
+ask_dir() {
+  local q=$1 def=$2 p
+  while true; do
+    p=$(abs_path "$(ask "$q" "$def")")
+    if [[ $p == "$ROOT" || $p == "$ROOT"/* ]]; then
+      c_warn "jangan di dalam folder repo ($ROOT); pilih folder lain"
+      [[ $YES == 1 || ! -t 0 ]] && exit 1
+      continue
+    fi
+    echo "$p"
+    return
+  done
+}
+
 # Nilai lama dari config.env (kalau install ulang) jadi default
 if [[ -f $CONFIG ]]; then
   # shellcheck disable=SC1090
@@ -98,8 +120,13 @@ c_ok "dependensi lengkap"
 
 # ---------------------------------------------------------------- llama.cpp
 step "2. llama.cpp / llama-server"
-LLAMA_DIR=${LLAMA_DIR:-$(ask "Folder llama.cpp" "${OLD_LLAMA:-$HOME/llama.cpp}")}
-LLAMA_DIR=${LLAMA_DIR/#\~/$HOME}
+echo "Folder tempat program llama.cpp (source + hasil build) disimpan."
+echo "Ini BUKAN folder model — folder model ditanyakan di langkah 3. Cukup tekan Enter."
+if [[ -n $LLAMA_DIR ]]; then
+  LLAMA_DIR=$(abs_path "$LLAMA_DIR")
+else
+  LLAMA_DIR=$(ask_dir "Folder llama.cpp" "${OLD_LLAMA:-$HOME/llama.cpp}")
+fi
 BIN="$LLAMA_DIR/build/bin/llama-server"
 
 build_llama() {
@@ -117,6 +144,9 @@ build_llama() {
 if [[ -x $BIN && $REBUILD == 0 ]]; then
   c_ok "memakai llama-server yang sudah ada: $("$BIN" --version 2>&1 | grep -m1 version || echo "$BIN")"
 else
+  if [[ ! -d $LLAMA_DIR/.git ]] && ! confirm "llama.cpp belum ada. Unduh & bangun di $LLAMA_DIR?" y; then
+    c_err "dibatalkan"; exit 1
+  fi
   build_llama
   [[ -x $BIN ]] || { c_err "build gagal: $BIN tidak ada"; exit 1; }
   c_ok "llama-server siap: $BIN"
@@ -124,8 +154,11 @@ fi
 
 # ---------------------------------------------------------------- model
 step "3. Folder model"
-MODELS_DIR=${MODELS_DIR:-$(ask "Folder model GGUF" "${OLD_MODELS:-$HOME/models}")}
-MODELS_DIR=${MODELS_DIR/#\~/$HOME}
+if [[ -n $MODELS_DIR ]]; then
+  MODELS_DIR=$(abs_path "$MODELS_DIR")
+else
+  MODELS_DIR=$(ask_dir "Folder model GGUF" "${OLD_MODELS:-$HOME/models}")
+fi
 mkdir -p "$MODELS_DIR"
 mapfile -t ggufs < <(find "$MODELS_DIR" -maxdepth 2 -name '*.gguf' ! -name '*.part' | sort)
 if ((${#ggufs[@]})); then
@@ -135,6 +168,9 @@ if ((${#ggufs[@]})); then
   done
 else
   c_warn "belum ada file .gguf di $MODELS_DIR — taruh model di sana, lalu: llama-lokal restart"
+  if ! confirm "Tetap pakai folder model yang masih kosong ini?" n; then
+    c_err "dibatalkan; jalankan ulang ./install.sh dan isi folder model yang benar"; exit 1
+  fi
 fi
 
 PRESET=""
