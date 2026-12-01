@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Kendali llama-server lokal: start | stop | restart | status | logs | models | url
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+CONFIG="${LLAMA_LOKAL_CONFIG:-$ROOT/config.env}"
+SERVICE=llama-server
+RUN_DIR="$ROOT/run"
+LOG_DIR="$ROOT/logs"
+PID_FILE="$RUN_DIR/server.pid"
+LOG_FILE="$LOG_DIR/server.log"
+
+if [[ ! -f $CONFIG ]]; then
+  echo "config tidak ditemukan: $CONFIG (jalankan ./install.sh dulu)" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+source "$CONFIG"
+MODE=${MODE:-manual}
+PORT=${PORT:-8080}
+BASE="http://127.0.0.1:$PORT"
+
+auth_header=()
+if [[ -n ${API_KEY:-} ]]; then
+  auth_header=(-H "Authorization: Bearer $API_KEY")
+fi
+
+health() { curl -fsS -m 3 "$BASE/health" >/dev/null 2>&1; }
+
+wait_ready() {
+  local i
+  for ((i = 0; i < ${1:-60}; i++)); do
+    health && return 0
+    sleep 1
+  done
+  return 1
+}
+
+manual_pid() {
+  [[ -f $PID_FILE ]] || return 1
+  local pid
+  pid=$(<"$PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "$pid"
+  else
+    rm -f "$PID_FILE"
+    return 1
+  fi
+}
+
+port_busy() { ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; }
+
+cmd_start() {
+  if [[ $MODE == auto ]]; then
+    sudo systemctl start "$SERVICE"
+  else
+    if [[ ${1:-} == --fg ]]; then
+      exec "$ROOT/scripts/run-server.sh"
+    fi
+    if pid=$(manual_pid); then
+      echo "Sudah berjalan (PID $pid)."
+      return 0
+    fi
+    if port_busy; then
+      echo "Port $PORT sudah dipakai proses lain. Cek: ss -ltnp 'sport = :$PORT'" >&2
+      exit 1
+    fi
+    mkdir -p "$RUN_DIR" "$LOG_DIR"
+    nohup "$ROOT/scripts/run-server.sh" >>"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+    echo "Dijalankan di latar belakang (PID $!), log: $LOG_FILE"
+  fi
+  if wait_ready 60; then
+    echo "Siap: $BASE"
+  else
+    echo "Server belum menjawab /health setelah 60 detik. Lihat: llama-lokal logs" >&2
+    exit 1
+  fi
+}
+
+cmd_stop() {
+  if [[ $MODE == auto ]]; then
+    sudo systemctl stop "$SERVICE"
+    echo "Service $SERVICE dihentikan."
+    return 0
+  fi
+  local pid i
+  if ! pid=$(manual_pid); then
+    echo "Tidak sedang berjalan."
+    return 0
+  fi
+  kill "$pid"
+  for ((i = 0; i < 20; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "Belum berhenti, memaksa (SIGKILL)."
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  echo "Dihentikan."
+}
+
+cmd_status() {
+  echo "Mode      : $MODE"
+  if [[ $MODE == auto ]]; then
+    echo "Service   : $(systemctl is-active "$SERVICE" 2>/dev/null || true) / $(systemctl is-enabled "$SERVICE" 2>/dev/null || true)"
+  elif pid=$(manual_pid); then
+    echo "Proses    : berjalan (PID $pid)"
+  else
+    echo "Proses    : tidak berjalan"
+  fi
+  if health; then echo "Health    : OK"; else echo "Health    : tidak menjawab"; fi
+  echo "Model dir : ${MODELS_DIR:-?}"
+  cmd_url
+}
+
+cmd_logs() {
+  if [[ $MODE == auto ]]; then
+    journalctl -u "$SERVICE" -f -n 50
+  else
+    tail -n 50 -f "$LOG_FILE"
+  fi
+}
+
+cmd_models() {
+  curl -fsS -m 10 "${auth_header[@]}" "$BASE/models" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+items = d.get("data", d if isinstance(d, list) else [])
+for m in items:
+    st = m.get("status")
+    st = st.get("value") if isinstance(st, dict) else st
+    print("%-10s %s" % (st or "-", m.get("id")))
+'
+}
+
+cmd_url() {
+  echo "Lokal     : $BASE"
+  if [[ ${TAILSCALE:-0} == 1 ]] && command -v tailscale >/dev/null; then
+    local ip name
+    ip=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    name=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)
+    [[ -n $ip ]] && echo "Tailscale : http://$ip:$PORT"
+    [[ -n $name ]] && echo "            http://$name:$PORT"
+  fi
+  return 0
+}
+
+usage() {
+  cat <<EOF
+Pemakaian: llama-lokal <perintah>
+  start [--fg]  jalankan server (--fg: di depan layar, mode manual; Ctrl+C untuk berhenti)
+  stop          hentikan server
+  restart       hentikan lalu jalankan lagi (pakai setelah mengubah config.env)
+  status        mode, status proses, health, alamat akses
+  logs          ikuti log server
+  models        daftar model di folder model beserta statusnya
+  url           alamat lokal & Tailscale
+EOF
+}
+
+case ${1:-} in
+  start) shift; cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  restart)
+    if [[ $MODE == auto ]]; then
+      sudo systemctl restart "$SERVICE"
+      wait_ready 60 && echo "Siap: $BASE" || { echo "Belum siap, lihat: llama-lokal logs" >&2; exit 1; }
+    else
+      cmd_stop
+      cmd_start
+    fi
+    ;;
+  status) cmd_status ;;
+  logs) cmd_logs ;;
+  models) cmd_models ;;
+  url) cmd_url ;;
+  -h | --help | help | "") usage ;;
+  *) usage; exit 1 ;;
+esac

@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Pemasang Llama_sever_lokal: membangun/memakai llama-server dari llama.cpp,
+# memakai model dari folder model, akses lokal + Tailscale, mode otomatis atau manual.
+#
+# Pemakaian:
+#   ./install.sh                    interaktif (ditanya satu per satu)
+#   ./install.sh --auto -y          otomatis (service systemd), terima semua default
+#   ./install.sh --manual -y        manual (jalankan sendiri dengan `llama-lokal start`)
+# Opsi lain: --models DIR  --port N  --llama-dir DIR  --no-tailscale  --rebuild
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+CONFIG="$ROOT/config.env"
+SERVICE=llama-server
+UNIT="/etc/systemd/system/$SERVICE.service"
+MARKER="Llama_sever_lokal"
+LLAMA_REPO="https://github.com/ggml-org/llama.cpp"
+
+MODE=""
+MODELS_DIR=""
+PORT=""
+LLAMA_DIR=""
+TAILSCALE=""
+REBUILD=0
+YES=0
+
+c_ok() { printf '\033[32m✔\033[0m %s\n' "$*"; }
+c_warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
+c_err() { printf '\033[31m✘\033[0m %s\n' "$*" >&2; }
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --auto) MODE=auto ;;
+    --manual) MODE=manual ;;
+    --models) MODELS_DIR=${2:?}; shift ;;
+    --port) PORT=${2:?}; shift ;;
+    --llama-dir) LLAMA_DIR=${2:?}; shift ;;
+    --no-tailscale) TAILSCALE=0 ;;
+    --rebuild) REBUILD=1 ;;
+    -y | --yes) YES=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) c_err "opsi tidak dikenal: $1"; usage; exit 1 ;;
+  esac
+  shift
+done
+
+# ask "Pertanyaan" default  -> mencetak jawaban (default jika -y / Enter)
+ask() {
+  local q=$1 def=$2 ans
+  if [[ $YES == 1 || ! -t 0 ]]; then
+    echo "$def"
+    return
+  fi
+  read -r -p "$q [$def]: " ans
+  echo "${ans:-$def}"
+}
+
+# confirm "Pertanyaan" y|n
+confirm() {
+  local ans
+  ans=$(ask "$1 (y/n)" "${2:-y}")
+  [[ $ans =~ ^[YyIi] ]]
+}
+
+# Nilai lama dari config.env (kalau install ulang) jadi default
+if [[ -f $CONFIG ]]; then
+  # shellcheck disable=SC1090
+  OLD_MODE=$(source "$CONFIG"; echo "${MODE:-}")
+  # shellcheck disable=SC1090
+  OLD_MODELS=$(source "$CONFIG"; echo "${MODELS_DIR:-}")
+  # shellcheck disable=SC1090
+  OLD_PORT=$(source "$CONFIG"; echo "${PORT:-}")
+  # shellcheck disable=SC1090
+  OLD_LLAMA=$(source "$CONFIG"; echo "${LLAMA_DIR:-}")
+fi
+
+echo "Llama_sever_lokal — pemasang llama-server lokal"
+
+# ---------------------------------------------------------------- dependensi
+step "1. Memeriksa dependensi"
+missing=()
+for c in git cmake g++ make curl python3; do
+  command -v "$c" >/dev/null || missing+=("$c")
+done
+if ((${#missing[@]})); then
+  c_warn "belum terpasang: ${missing[*]}"
+  if confirm "Pasang lewat apt (butuh sudo)?" y; then
+    sudo apt-get update
+    sudo apt-get install -y git cmake build-essential curl python3
+  else
+    c_err "dependensi belum lengkap"; exit 1
+  fi
+fi
+c_ok "dependensi lengkap"
+
+# ---------------------------------------------------------------- llama.cpp
+step "2. llama.cpp / llama-server"
+LLAMA_DIR=${LLAMA_DIR:-$(ask "Folder llama.cpp" "${OLD_LLAMA:-$HOME/llama.cpp}")}
+LLAMA_DIR=${LLAMA_DIR/#\~/$HOME}
+BIN="$LLAMA_DIR/build/bin/llama-server"
+
+build_llama() {
+  if [[ ! -d $LLAMA_DIR/.git ]]; then
+    echo "Mengunduh llama.cpp ke $LLAMA_DIR ..."
+    git clone --depth 1 "$LLAMA_REPO" "$LLAMA_DIR"
+  elif [[ $REBUILD == 1 ]] && confirm "Perbarui llama.cpp (git pull) sebelum build?" y; then
+    git -C "$LLAMA_DIR" pull --ff-only
+  fi
+  echo "Membangun llama-server ($(nproc) core, bisa 10–30 menit di Pi)..."
+  cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF >/dev/null
+  cmake --build "$LLAMA_DIR/build" --config Release --target llama-server -j "$(nproc)"
+}
+
+if [[ -x $BIN && $REBUILD == 0 ]]; then
+  c_ok "memakai llama-server yang sudah ada: $("$BIN" --version 2>&1 | grep -m1 version || echo "$BIN")"
+else
+  build_llama
+  [[ -x $BIN ]] || { c_err "build gagal: $BIN tidak ada"; exit 1; }
+  c_ok "llama-server siap: $BIN"
+fi
+
+# ---------------------------------------------------------------- model
+step "3. Folder model"
+MODELS_DIR=${MODELS_DIR:-$(ask "Folder model GGUF" "${OLD_MODELS:-$HOME/models}")}
+MODELS_DIR=${MODELS_DIR/#\~/$HOME}
+mkdir -p "$MODELS_DIR"
+mapfile -t ggufs < <(find "$MODELS_DIR" -maxdepth 2 -name '*.gguf' ! -name '*.part' | sort)
+if ((${#ggufs[@]})); then
+  c_ok "${#ggufs[@]} model ditemukan di $MODELS_DIR:"
+  for f in "${ggufs[@]}"; do
+    printf '   - %s (%s)\n' "${f#"$MODELS_DIR"/}" "$(du -h "$f" | cut -f1)"
+  done
+else
+  c_warn "belum ada file .gguf di $MODELS_DIR — taruh model di sana, lalu: llama-lokal restart"
+fi
+
+PRESET=""
+mapfile -t presets < <(find "$MODELS_DIR" -maxdepth 1 -iname '*preset*.ini' | sort)
+if ((${#presets[@]})); then
+  if confirm "Pakai file preset ${presets[0]##*/}?" y; then
+    PRESET=${presets[0]}
+  fi
+fi
+
+# ---------------------------------------------------------------- mode
+step "4. Mode jalan"
+if [[ -z $MODE ]]; then
+  echo "  1) Otomatis — service systemd, langsung jalan dan nyala sendiri saat Pi boot"
+  echo "  2) Manual   — jalankan sendiri dengan: llama-lokal start / stop"
+  def=1
+  [[ ${OLD_MODE:-} == manual ]] && def=2
+  case $(ask "Pilih mode" "$def") in
+    2 | manual | m) MODE=manual ;;
+    *) MODE=auto ;;
+  esac
+fi
+c_ok "mode: $MODE"
+
+PORT=${PORT:-$(ask "Port" "${OLD_PORT:-8080}")}
+if [[ -z $TAILSCALE ]]; then
+  if command -v tailscale >/dev/null && tailscale status >/dev/null 2>&1; then
+    TAILSCALE=1
+  else
+    c_warn "Tailscale tidak terpasang/aktif — server hanya bisa diakses dari Pi ini"
+    TAILSCALE=0
+  fi
+fi
+
+# ---------------------------------------------------------------- config.env
+step "5. Menulis config.env"
+OLD_API_KEY="" OLD_CTX="" OLD_EXTRA="" OLD_MAX="1" OLD_AUTOLOAD="1"
+if [[ -f $CONFIG ]]; then
+  cp "$CONFIG" "$CONFIG.bak"
+  # shellcheck disable=SC1090
+  eval "$(source "$CONFIG"; printf 'OLD_API_KEY=%q OLD_CTX=%q OLD_EXTRA=%q OLD_MAX=%q OLD_AUTOLOAD=%q\n' \
+    "${API_KEY:-}" "${CTX_SIZE:-}" "${EXTRA_ARGS:-}" "${MODELS_MAX:-1}" "${MODELS_AUTOLOAD:-1}")"
+fi
+{
+  echo "# Dibuat oleh install.sh pada $(date '+%F %T'). Setelah mengubah: llama-lokal restart"
+  echo "# Penjelasan tiap nilai: lihat config.env.example"
+  printf 'MODE=%q\n' "$MODE"
+  printf 'LLAMA_DIR=%q\n' "$LLAMA_DIR"
+  printf 'MODELS_DIR=%q\n' "$MODELS_DIR"
+  printf 'MODELS_PRESET=%q\n' "$PRESET"
+  printf 'MODELS_MAX=%q\n' "$OLD_MAX"
+  printf 'MODELS_AUTOLOAD=%q\n' "$OLD_AUTOLOAD"
+  printf 'HOST=%q\n' "127.0.0.1"
+  printf 'PORT=%q\n' "$PORT"
+  printf 'TAILSCALE=%q\n' "$TAILSCALE"
+  printf 'CTX_SIZE=%q\n' "$OLD_CTX"
+  printf 'API_KEY=%q\n' "$OLD_API_KEY"
+  printf 'EXTRA_ARGS=%q\n' "$OLD_EXTRA"
+} >"$CONFIG"
+chmod 600 "$CONFIG"
+c_ok "$CONFIG"
+
+chmod +x "$ROOT/scripts/run-server.sh" "$ROOT/bin/llama-lokal" "$ROOT/uninstall.sh"
+mkdir -p "$HOME/.local/bin"
+ln -sf "$ROOT/bin/llama-lokal" "$HOME/.local/bin/llama-lokal"
+c_ok "perintah llama-lokal → ~/.local/bin/llama-lokal"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) c_warn "$HOME/.local/bin belum ada di PATH; tambahkan ke ~/.bashrc: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+esac
+
+# ---------------------------------------------------------------- service
+step "6. Service ($MODE)"
+backup_foreign_unit() {
+  if [[ -f $UNIT ]] && ! grep -q "$MARKER" "$UNIT"; then
+    mkdir -p "$ROOT/backup"
+    local dst
+    dst="$ROOT/backup/$SERVICE.service.$(date +%Y%m%d-%H%M%S)"
+    cp "$UNIT" "$dst"
+    c_ok "unit lama dicadangkan: $dst"
+  fi
+}
+
+# hentikan server mode manual yang mungkin masih jalan dari instalasi sebelumnya
+if [[ -f $ROOT/run/server.pid ]]; then
+  old_pid=$(<"$ROOT/run/server.pid")
+  if kill "$old_pid" 2>/dev/null; then
+    c_ok "server manual lama (PID $old_pid) dihentikan"
+    sleep 2
+  fi
+  rm -f "$ROOT/run/server.pid"
+fi
+
+if [[ $MODE == auto ]]; then
+  backup_foreign_unit
+  tmp=$(mktemp)
+  sed -e "s|@ROOT@|$ROOT|g" -e "s|@USER@|$(id -un)|g" "$ROOT/systemd/$SERVICE.service.template" >"$tmp"
+  sudo install -m 644 "$tmp" "$UNIT"
+  rm -f "$tmp"
+  sudo systemctl daemon-reload
+  sudo systemctl enable "$SERVICE" >/dev/null 2>&1
+  sudo systemctl restart "$SERVICE"
+  c_ok "service $SERVICE terpasang, aktif, dan nyala saat boot"
+else
+  if [[ -f $UNIT ]]; then
+    if systemctl is-enabled "$SERVICE" >/dev/null 2>&1 || systemctl is-active "$SERVICE" >/dev/null 2>&1; then
+      backup_foreign_unit
+      echo "Service $SERVICE masih aktif/otomatis; mode manual butuh port $PORT bebas."
+      if confirm "Matikan service $SERVICE (stop + disable)?" y; then
+        sudo systemctl disable --now "$SERVICE"
+        c_ok "service $SERVICE dimatikan"
+      else
+        c_warn "service dibiarkan; llama-lokal start akan gagal selama port $PORT dipakai"
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- tailscale
+step "7. Akses Tailscale"
+if [[ $TAILSCALE == 1 ]]; then
+  ts_cmd=(tailscale serve --bg --tcp "$PORT" "tcp://127.0.0.1:$PORT")
+  if "${ts_cmd[@]}" >/dev/null 2>&1 || sudo "${ts_cmd[@]}" >/dev/null; then
+    c_ok "port $PORT diteruskan ke Tailscale (hanya perangkat di tailnet, tidak lewat Funnel/internet)"
+  else
+    c_warn "gagal menjalankan: ${ts_cmd[*]}"
+  fi
+else
+  echo "dilewati (TAILSCALE=0)"
+fi
+
+# ---------------------------------------------------------------- selesai
+step "8. Uji"
+if [[ $MODE == auto ]]; then
+  "$ROOT/bin/llama-lokal" status || true
+  if curl -fsS -m 30 --retry 15 --retry-delay 2 --retry-connrefused "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    c_ok "server menjawab /health"
+  else
+    c_warn "server belum menjawab; cek: llama-lokal logs"
+  fi
+else
+  if confirm "Jalankan server sekarang?" y; then
+    "$ROOT/bin/llama-lokal" start || true
+  fi
+  "$ROOT/bin/llama-lokal" url
+fi
+
+cat <<EOF
+
+Selesai. Perintah:
+  llama-lokal status | start | stop | restart | logs | models | url
+Ubah setelan di $CONFIG lalu: llama-lokal restart
+EOF

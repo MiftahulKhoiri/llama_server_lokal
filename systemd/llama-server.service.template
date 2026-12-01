@@ -1,0 +1,19 @@
+# Dibuat oleh Llama_sever_lokal (install.sh). Jangan diedit di sini:
+# ubah @ROOT@/config.env lalu jalankan `llama-lokal restart`.
+[Unit]
+Description=llama.cpp server lokal (Llama_sever_lokal)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/scripts/run-server.sh
+Restart=on-failure
+RestartSec=5
+# exit 2 = config/biner/folder model salah; restart tidak akan membantu
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target
