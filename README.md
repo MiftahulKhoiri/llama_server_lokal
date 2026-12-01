@@ -1,4 +1,4 @@
-# Llama_sever_lokal
+# Llama_srever_lokal
 
 Pasang dan jalankan **llama-server** (llama.cpp) di Raspberry Pi / Linux sebagai server AI
 lokal yang:
