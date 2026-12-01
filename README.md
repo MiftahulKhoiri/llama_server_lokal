@@ -5,30 +5,37 @@ lokal yang:
 
 - memakai **semua model GGUF dari satu folder** (mode router; model dipilih lewat API dan
   dimuat otomatis saat diminta),
-- hanya bisa diakses dari **Pi itu sendiri dan perangkat di jaringan Tailscale**-mu
-  (tidak terbuka ke WiFi/LAN, tidak ke internet),
+- bisa diakses dari **WiFi/LAN, Tailscale, dan Pi itu sendiri**, atau dibatasi hanya
+  Tailscale + lokal, atau lokal saja (dipilih saat instal),
 - bisa jalan **otomatis** (service systemd, nyala saat boot) atau **manual**.
 
 API-nya kompatibel OpenAI (`/v1/chat/completions`, `/v1/models`, dst.), jadi bisa dipakai
 klien apa pun yang mendukung OpenAI API.
 
-## Cara kerja
+## Pilihan akses
+
+| Akses | Bisa dipakai dari | Cara kerja |
+|---|---|---|
+| **1) LAN + Tailscale + lokal** (default) | perangkat di WiFi/LAN yang sama, perangkat di tailnet, Pi sendiri | llama-server mendengar di `0.0.0.0`; alamat Tailscale Pi langsung bisa dipakai |
+| **2) Tailscale + lokal** | perangkat di tailnet, Pi sendiri | llama-server hanya di `127.0.0.1`; `tailscale serve --tcp` meneruskan port yang sama di alamat Tailscale (*tailnet only*, bukan Funnel) |
+| **3) Lokal saja** | Pi sendiri | llama-server hanya di `127.0.0.1` |
 
 ```
-Termux / laptop ──Tailscale──▶ 100.x.x.x:8080 ──tailscale serve──▶ 127.0.0.1:8080
-                                                                    llama-server (router)
-                                                                     └─ ~/models/*.gguf
+HP/laptop di WiFi yang sama ──▶ 192.168.x.x:8080 ─┐
+HP/laptop di tailnet ─Tailscale─▶ 100.x.x.x:8080 ──┼─▶ llama-server (router, akses 1)
+Pi sendiri ───────────────────▶ 127.0.0.1:8080 ───┘     └─ ~/models/*.gguf
 ```
 
-- llama-server hanya mendengar di `127.0.0.1`, jadi tertutup dari jaringan lain.
-- `tailscale serve --tcp` meneruskan port yang sama di alamat Tailscale Pi ke server lokal
-  (*tailnet only*, bukan Funnel). Lalu lintasnya terenkripsi WireGuard.
+- Akses LAN cocok untuk perangkat yang tidak bisa memasang Tailscale dan lebih cepat karena
+  tidak lewat relay. Siapa pun di WiFi yang sama bisa memakainya, jadi isi `API_KEY` di
+  `config.env` jika jaringannya tidak sepenuhnya milikmu.
+- IP LAN bisa berubah (DHCP / hotspot HP). `llama-lokal url` selalu menampilkan IP terkini;
+  di perangkat yang mendukung mDNS bisa juga memakai `http://raspberrypi.local:8080`.
 - `--models-max 1`: memuat model lain otomatis melepas model sebelumnya, supaya RAM aman.
 
 ## Instalasi
 
-Butuh: Raspberry Pi OS / Debian / Ubuntu, `sudo`, dan Tailscale yang sudah login
-(opsional, tanpa Tailscale server hanya bisa diakses dari Pi).
+Butuh: Raspberry Pi OS / Debian / Ubuntu dan `sudo`. Tailscale opsional (wajib untuk akses 2).
 
 ```bash
 git clone https://github.com/MiftahulKhoiri/Llama_server_lokal.git
@@ -40,37 +47,43 @@ Pemasang akan:
 
 1. memeriksa dependensi (`git cmake build-essential curl python3`), menawarkan `apt install` bila kurang;
 2. memakai llama.cpp yang sudah ada (default `~/llama.cpp`) atau mengunduh & membangunnya
-   (10–30 menit di Pi 5);
+   (10–30 menit di Pi 5). Ini folder **program**, bukan folder model, cukup tekan Enter;
 3. menanyakan **folder model** (default `~/models`) dan menampilkan model yang ditemukan,
    serta memakai file `*preset*.ini` di folder itu bila ada;
 4. menanyakan **mode jalan**:
    - **1) Otomatis**: service systemd `llama-server`, langsung jalan dan nyala sendiri saat boot;
    - **2) Manual**: tidak jalan sendiri; jalankan dengan `llama-lokal start`;
-5. menulis `config.env`, memasang perintah `llama-lokal` ke `~/.local/bin`;
-6. memasang service (mode otomatis) atau mematikan service lama (mode manual);
-7. meneruskan port ke Tailscale;
-8. menguji `/health` dan menampilkan alamat akses.
+5. menanyakan **port** dan **akses jaringan** (tabel di atas);
+6. menulis `config.env`, memasang perintah `llama-lokal` ke `~/.local/bin`;
+7. memasang service (mode otomatis) atau mematikan service lama (mode manual), dan
+   menyalakan/mematikan penerusan `tailscale serve` sesuai akses;
+8. menguji `/health` dan menampilkan semua alamat akses.
+
+Path folder yang diketik relatif dianggap dari folder home dan disimpan sebagai path
+lengkap; folder di dalam folder repo ditolak.
 
 Tanpa tanya-jawab:
 
 ```bash
-./install.sh --auto -y          # otomatis, semua default
-./install.sh --manual -y        # manual, semua default
+./install.sh --auto -y                       # otomatis, semua default (akses LAN)
+./install.sh --auto --access tailscale -y    # otomatis, hanya Tailscale + lokal
+./install.sh --manual -y                     # manual, semua default
 ./install.sh --models /data/gguf --port 8080 --auto
 ```
 
 | Opsi | Arti |
 |---|---|
 | `--auto` / `--manual` | mode jalan |
+| `--access lan\|tailscale\|lokal` | akses jaringan |
 | `--models DIR` | folder model GGUF |
 | `--port N` | port (default 8080) |
 | `--llama-dir DIR` | folder llama.cpp (default `~/llama.cpp`) |
 | `--rebuild` | bangun ulang llama-server (tawarkan `git pull` dulu) |
-| `--no-tailscale` | jangan teruskan ke Tailscale (hanya lokal) |
+| `--no-tailscale` | sama dengan `--access lokal` |
 | `-y` | terima semua jawaban default |
 
 Menjalankan `./install.sh` lagi aman: nilai lama di `config.env` jadi default, dan bisa
-dipakai untuk **pindah mode** (otomatis ↔ manual).
+dipakai untuk **pindah mode** (otomatis ↔ manual) atau **pindah akses**.
 
 > Jika sebelumnya sudah ada service `llama-server` yang bukan buatan repo ini, unitnya
 > dicadangkan ke `backup/` sebelum diganti atau dimatikan.
@@ -78,30 +91,33 @@ dipakai untuk **pindah mode** (otomatis ↔ manual).
 ## Pemakaian
 
 ```bash
-llama-lokal status      # mode, proses, health, alamat akses
+llama-lokal status      # mode, akses, proses, health, alamat akses
 llama-lokal start       # jalankan (manual: di latar belakang; --fg: di depan layar)
 llama-lokal stop
 llama-lokal restart     # setelah mengubah config.env
 llama-lokal logs        # ikuti log (journalctl di mode otomatis, logs/server.log di mode manual)
 llama-lokal models      # daftar model + status loaded/unloaded
-llama-lokal url         # alamat lokal & Tailscale
+llama-lokal url         # alamat lokal, LAN, dan Tailscale
 ```
 
 Di mode otomatis, `start/stop/restart` memakai `sudo systemctl`.
 
-### Memanggil dari perangkat lain (lewat Tailscale)
+### Memanggil dari perangkat lain
+
+Pakai alamat dari `llama-lokal url` (IP LAN atau IP/nama Tailscale):
 
 ```bash
-curl http://<ip-tailscale-pi>:8080/v1/models
+curl http://<alamat-pi>:8080/v1/models
 
-curl http://<ip-tailscale-pi>:8080/v1/chat/completions \
+curl http://<alamat-pi>:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model": "Qwen3.5-4B-Instruct-Q4_K_M",
        "messages": [{"role": "user", "content": "Halo!"}]}'
 ```
 
-Nama model = nama file GGUF tanpa `.gguf`. Web UI bawaan llama.cpp juga bisa dibuka di
-browser: `http://<ip-tailscale-pi>:8080`.
+Nama model = nama file GGUF tanpa `.gguf`. Jika `API_KEY` diisi, tambahkan
+`-H 'Authorization: Bearer <key>'`. Web UI bawaan llama.cpp juga bisa dibuka di
+browser: `http://<alamat-pi>:8080`.
 
 ### Menambah / menghapus model
 
@@ -119,15 +135,16 @@ tidak melihat file setengah jadi.
 | `MODELS_PRESET` | kosong | file preset INI llama-server (mis. konteks per model) |
 | `MODELS_MAX` | `1` | jumlah model yang boleh dimuat bersamaan |
 | `MODELS_AUTOLOAD` | `1` | `0` = model harus dimuat manual lewat `POST /models/load` |
-| `HOST` | `127.0.0.1` | biarkan; akses jaringan lewat Tailscale |
-| `PORT` | `8080` | port lokal dan Tailscale |
-| `TAILSCALE` | `1` | teruskan port ke Tailscale |
+| `ACCESS` | `lan` | `lan`, `tailscale`, atau `lokal` |
+| `HOST` | `0.0.0.0` | diatur installer sesuai `ACCESS` |
+| `PORT` | `8080` | port lokal, LAN, dan Tailscale |
+| `TAILSCALE` | `0` | `1` hanya untuk `ACCESS=tailscale` (penerusan `tailscale serve`) |
 | `CTX_SIZE` | kosong | panjang konteks (kosong = ikut preset/model) |
 | `API_KEY` | kosong | jika diisi, klien wajib kirim `Authorization: Bearer <key>` |
 | `EXTRA_ARGS` | kosong | argumen tambahan llama-server, mis. `--threads 4` |
 
 Penjelasan lengkap ada di `config.env.example`. Setelah mengubah: `llama-lokal restart`.
-Mengganti `MODE` atau `PORT` sebaiknya lewat `./install.sh` agar service & Tailscale ikut diperbarui.
+Mengganti `MODE`, `ACCESS`, atau `PORT` lewat `./install.sh` agar service & Tailscale ikut diperbarui.
 
 ## Copot
 
@@ -156,8 +173,13 @@ config.env.example                 contoh & penjelasan konfigurasi
 
 - **`Port 8080 sudah dipakai`** (mode manual): service lama masih jalan. Cek dengan
   `ss -ltnp 'sport = :8080'`, atau jalankan ulang `./install.sh --manual`.
-- **Tidak bisa diakses dari HP**: pastikan HP login ke tailnet yang sama dan
-  `tailscale serve status` menampilkan `tcp://…:8080 (tailnet only)`.
+- **Server gagal start setelah pindah ke akses LAN** (`address already in use`): penerusan
+  `tailscale serve` lama masih memegang port. Matikan: `tailscale serve --tcp=8080 off`,
+  lalu `llama-lokal restart`. (`install.sh` melakukan ini otomatis.)
+- **Tidak bisa diakses lewat IP LAN**: pastikan `llama-lokal status` menampilkan akses `lan`,
+  perangkat ada di WiFi yang sama, dan IP-nya masih sama (`llama-lokal url`).
+- **Tidak bisa diakses dari HP lewat Tailscale**: pastikan HP login ke tailnet yang sama.
+  Untuk akses 2, `tailscale serve status` harus menampilkan `tcp://…:8080 (tailnet only)`.
 - **Model gagal dimuat / Pi lambat**: model terlalu besar untuk RAM; pakai kuantisasi
   lebih kecil atau kurangi konteks (`CTX_SIZE`).
 - **Log**: `llama-lokal logs`.

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Pemasang Llama_server_lokal: membangun/memakai llama-server dari llama.cpp,
-# memakai model dari folder model, akses lokal + Tailscale, mode otomatis atau manual.
+# memakai model dari folder model, akses LAN/Tailscale/lokal, mode otomatis atau manual.
 #
 # Pemakaian:
 #   ./install.sh                    interaktif (ditanya satu per satu)
 #   ./install.sh --auto -y          otomatis (service systemd), terima semua default
 #   ./install.sh --manual -y        manual (jalankan sendiri dengan `llama-lokal start`)
-# Opsi lain: --models DIR  --port N  --llama-dir DIR  --no-tailscale  --rebuild
+# Opsi lain: --access lan|tailscale|lokal  --models DIR  --port N  --llama-dir DIR  --rebuild
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -20,7 +20,7 @@ MODE=""
 MODELS_DIR=""
 PORT=""
 LLAMA_DIR=""
-TAILSCALE=""
+ACCESS=""
 REBUILD=0
 YES=0
 
@@ -38,7 +38,8 @@ while [[ $# -gt 0 ]]; do
     --models) MODELS_DIR=${2:?}; shift ;;
     --port) PORT=${2:?}; shift ;;
     --llama-dir) LLAMA_DIR=${2:?}; shift ;;
-    --no-tailscale) TAILSCALE=0 ;;
+    --access) ACCESS=${2:?}; shift ;;
+    --no-tailscale) ACCESS=lokal ;;
     --rebuild) REBUILD=1 ;;
     -y | --yes) YES=1 ;;
     -h | --help) usage; exit 0 ;;
@@ -97,6 +98,12 @@ if [[ -f $CONFIG ]]; then
   OLD_PORT=$(source "$CONFIG"; echo "${PORT:-}")
   # shellcheck disable=SC1090
   OLD_LLAMA=$(source "$CONFIG"; echo "${LLAMA_DIR:-}")
+  # shellcheck disable=SC1090
+  OLD_ACCESS=$(source "$CONFIG"
+    if [[ -n ${ACCESS:-} ]]; then echo "$ACCESS"
+    elif [[ ${HOST:-} == 0.0.0.0 ]]; then echo lan
+    elif [[ ${TAILSCALE:-0} == 1 ]]; then echo tailscale
+    else echo lokal; fi)
 fi
 
 echo "Llama_server_lokal — pemasang llama-server lokal"
@@ -196,14 +203,36 @@ fi
 c_ok "mode: $MODE"
 
 PORT=${PORT:-$(ask "Port" "${OLD_PORT:-8080}")}
-if [[ -z $TAILSCALE ]]; then
-  if command -v tailscale >/dev/null && tailscale status >/dev/null 2>&1; then
-    TAILSCALE=1
-  else
-    c_warn "Tailscale tidak terpasang/aktif — server hanya bisa diakses dari Pi ini"
-    TAILSCALE=0
-  fi
+
+step "4b. Akses jaringan"
+ts_ok=0
+if command -v tailscale >/dev/null && tailscale status >/dev/null 2>&1; then
+  ts_ok=1
 fi
+if [[ -z $ACCESS ]]; then
+  echo "  1) LAN + Tailscale + lokal — perangkat di WiFi/LAN yang sama, perangkat di tailnet, dan Pi sendiri"
+  echo "  2) Tailscale + lokal       — hanya perangkat di tailnet dan Pi sendiri (tertutup dari WiFi/LAN)"
+  echo "  3) Lokal saja              — hanya dari Pi ini"
+  case ${OLD_ACCESS:-lan} in tailscale) def=2 ;; lokal) def=3 ;; *) def=1 ;; esac
+  case $(ask "Pilih akses" "$def") in
+    2 | tailscale | t) ACCESS=tailscale ;;
+    3 | lokal | l) ACCESS=lokal ;;
+    *) ACCESS=lan ;;
+  esac
+fi
+case $ACCESS in
+  lan) HOST=0.0.0.0; TAILSCALE=0 ;;
+  tailscale)
+    HOST=127.0.0.1; TAILSCALE=1
+    if [[ $ts_ok == 0 ]]; then
+      c_warn "Tailscale tidak terpasang/aktif — akses dipindah ke: lokal saja"
+      ACCESS=lokal; TAILSCALE=0
+    fi
+    ;;
+  lokal) HOST=127.0.0.1; TAILSCALE=0 ;;
+  *) c_err "akses tidak dikenal: $ACCESS (pilih lan, tailscale, atau lokal)"; exit 1 ;;
+esac
+c_ok "akses: $ACCESS (host $HOST)"
 
 # ---------------------------------------------------------------- config.env
 step "5. Menulis config.env"
@@ -223,7 +252,8 @@ fi
   printf 'MODELS_PRESET=%q\n' "$PRESET"
   printf 'MODELS_MAX=%q\n' "$OLD_MAX"
   printf 'MODELS_AUTOLOAD=%q\n' "$OLD_AUTOLOAD"
-  printf 'HOST=%q\n' "127.0.0.1"
+  printf 'ACCESS=%q\n' "$ACCESS"
+  printf 'HOST=%q\n' "$HOST"
   printf 'PORT=%q\n' "$PORT"
   printf 'TAILSCALE=%q\n' "$TAILSCALE"
   printf 'CTX_SIZE=%q\n' "$OLD_CTX"
@@ -264,6 +294,13 @@ if [[ -f $ROOT/run/server.pid ]]; then
   rm -f "$ROOT/run/server.pid"
 fi
 
+# Penerusan `tailscale serve` di port ini harus dimatikan sebelum server bind ke 0.0.0.0,
+# karena keduanya akan berebut port yang sama di alamat Tailscale.
+if [[ $TAILSCALE != 1 && $ts_ok == 1 ]] && tailscale serve status 2>/dev/null | grep -q "tcp://.*:$PORT\b"; then
+  tailscale serve --tcp "$PORT" off >/dev/null 2>&1 || sudo tailscale serve --tcp "$PORT" off >/dev/null
+  c_ok "penerusan tailscale serve port $PORT dimatikan (tidak diperlukan lagi)"
+fi
+
 if [[ $MODE == auto ]]; then
   backup_foreign_unit
   tmp=$(mktemp)
@@ -290,7 +327,7 @@ else
 fi
 
 # ---------------------------------------------------------------- tailscale
-step "7. Akses Tailscale"
+step "7. Akses jaringan ($ACCESS)"
 if [[ $TAILSCALE == 1 ]]; then
   ts_cmd=(tailscale serve --bg --tcp "$PORT" "tcp://127.0.0.1:$PORT")
   if "${ts_cmd[@]}" >/dev/null 2>&1 || sudo "${ts_cmd[@]}" >/dev/null; then
@@ -298,8 +335,14 @@ if [[ $TAILSCALE == 1 ]]; then
   else
     c_warn "gagal menjalankan: ${ts_cmd[*]}"
   fi
+elif [[ $ACCESS == lan ]]; then
+  c_ok "server mendengar di semua jaringan (0.0.0.0:$PORT): LAN, Tailscale (langsung), dan lokal"
+  if [[ -z $OLD_API_KEY ]]; then
+    c_warn "semua perangkat di WiFi/LAN yang sama bisa memakai server ini. Untuk membatasi,"
+    c_warn "isi API_KEY di $CONFIG lalu: llama-lokal restart"
+  fi
 else
-  echo "dilewati (TAILSCALE=0)"
+  echo "hanya lokal (127.0.0.1:$PORT)"
 fi
 
 # ---------------------------------------------------------------- selesai
