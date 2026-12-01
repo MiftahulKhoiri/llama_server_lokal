@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Melepas Llama_sever_lokal: hentikan server, hapus service & penerusan Tailscale,
+# Melepas Llama_server_lokal: hentikan server, hapus service & penerusan Tailscale,
 # hapus perintah llama-lokal. Model, llama.cpp, dan config.env TIDAK dihapus.
 set -euo pipefail
 
@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CONFIG="$ROOT/config.env"
 SERVICE=llama-server
 UNIT="/etc/systemd/system/$SERVICE.service"
-MARKER="Llama_sever_lokal"
+MARKER="Llama_server_lokal"
 
 PORT=8080
 TAILSCALE=0

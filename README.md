@@ -1,4 +1,4 @@
-# Llama_srever_lokal
+# Llama_server_lokal
 
 Pasang dan jalankan **llama-server** (llama.cpp) di Raspberry Pi / Linux sebagai server AI
 lokal yang:
@@ -31,8 +31,8 @@ Butuh: Raspberry Pi OS / Debian / Ubuntu, `sudo`, dan Tailscale yang sudah login
 (opsional, tanpa Tailscale server hanya bisa diakses dari Pi).
 
 ```bash
-git clone https://github.com/MiftahulKhoiri/Llama_sever_lokal.git
-cd Llama_sever_lokal
+git clone https://github.com/MiftahulKhoiri/Llama_server_lokal.git
+cd Llama_server_lokal
 ./install.sh
 ```
 

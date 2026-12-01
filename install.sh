@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pemasang Llama_sever_lokal: membangun/memakai llama-server dari llama.cpp,
+# Pemasang Llama_server_lokal: membangun/memakai llama-server dari llama.cpp,
 # memakai model dari folder model, akses lokal + Tailscale, mode otomatis atau manual.
 #
 # Pemakaian:
@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CONFIG="$ROOT/config.env"
 SERVICE=llama-server
 UNIT="/etc/systemd/system/$SERVICE.service"
-MARKER="Llama_sever_lokal"
+MARKER="Llama_server_lokal"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp"
 
 MODE=""
@@ -77,7 +77,7 @@ if [[ -f $CONFIG ]]; then
   OLD_LLAMA=$(source "$CONFIG"; echo "${LLAMA_DIR:-}")
 fi
 
-echo "Llama_sever_lokal — pemasang llama-server lokal"
+echo "Llama_server_lokal — pemasang llama-server lokal"
 
 # ---------------------------------------------------------------- dependensi
 step "1. Memeriksa dependensi"

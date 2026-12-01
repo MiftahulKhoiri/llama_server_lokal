@@ -1,7 +1,7 @@
-# Dibuat oleh Llama_sever_lokal (install.sh). Jangan diedit di sini:
+# Dibuat oleh Llama_server_lokal (install.sh). Jangan diedit di sini:
 # ubah @ROOT@/config.env lalu jalankan `llama-lokal restart`.
 [Unit]
-Description=llama.cpp server lokal (Llama_sever_lokal)
+Description=llama.cpp server lokal (Llama_server_lokal)
 After=network-online.target
 Wants=network-online.target
 
