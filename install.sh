@@ -7,6 +7,7 @@
 #   ./install.sh --auto -y          otomatis (service systemd), terima semua default
 #   ./install.sh --manual -y        manual (jalankan sendiri dengan `llama-lokal start`)
 # Opsi lain: --access lan|tailscale|lokal  --models DIR  --port N  --llama-dir DIR  --rebuild
+#            --control / --no-control  (kontrol jarak jauh untuk Coding_server di mesin lain)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -23,6 +24,7 @@ LLAMA_DIR=""
 ACCESS=""
 REBUILD=0
 YES=0
+CONTROL=""
 
 c_ok() { printf '\033[32m✔\033[0m %s\n' "$*"; }
 c_warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
@@ -41,6 +43,8 @@ while [[ $# -gt 0 ]]; do
     --access) ACCESS=${2:?}; shift ;;
     --no-tailscale) ACCESS=lokal ;;
     --rebuild) REBUILD=1 ;;
+    --control) CONTROL=1 ;;
+    --no-control) CONTROL=0 ;;
     -y | --yes) YES=1 ;;
     -h | --help) usage; exit 0 ;;
     *) c_err "opsi tidak dikenal: $1"; usage; exit 1 ;;
@@ -234,6 +238,36 @@ case $ACCESS in
 esac
 c_ok "akses: $ACCESS (host $HOST)"
 
+step "4c. Kontrol jarak jauh"
+echo "Untuk aplikasi di mesin LAIN yang memakai llama-server ini (mis. Coding_server di Pi lain): mengatur"
+echo "ukuran konteks model lewat file preset tanpa SSH. Dilindungi token; hanya bisa mengubah ukuran konteks."
+OLD_CONTROL="" OLD_CONTROL_TOKEN="" OLD_CONTROL_PORT=""
+if [[ -f $CONFIG ]]; then
+  # shellcheck disable=SC1090
+  eval "$(source "$CONFIG"; printf 'OLD_CONTROL=%q OLD_CONTROL_TOKEN=%q OLD_CONTROL_PORT=%q\n' \
+    "${CONTROL_ENABLE:-}" "${CONTROL_TOKEN:-}" "${CONTROL_PORT:-}")"
+fi
+if [[ -z $CONTROL ]]; then
+  def=y
+  [[ $OLD_CONTROL == 0 ]] && def=n
+  if confirm "Aktifkan kontrol jarak jauh?" "$def"; then CONTROL=1; else CONTROL=0; fi
+fi
+CONTROL_PORT=${OLD_CONTROL_PORT:-$((PORT + 1))}
+CONTROL_TOKEN=$OLD_CONTROL_TOKEN
+if [[ $CONTROL == 1 ]]; then
+  if [[ -z $CONTROL_TOKEN ]]; then
+    CONTROL_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+  fi
+  if [[ -z $PRESET ]]; then
+    PRESET="$MODELS_DIR/coding_server_presets.ini"
+    [[ -f $PRESET ]] || printf 'version = 1\n' >"$PRESET"
+    c_ok "file preset dibuat: $PRESET"
+  fi
+  c_ok "kontrol jarak jauh: port $CONTROL_PORT (alamat & token: llama-lokal token)"
+else
+  c_ok "kontrol jarak jauh: mati"
+fi
+
 # ---------------------------------------------------------------- config.env
 step "5. Menulis config.env"
 OLD_API_KEY="" OLD_CTX="" OLD_EXTRA="" OLD_MAX="1" OLD_AUTOLOAD="1"
@@ -259,11 +293,14 @@ fi
   printf 'CTX_SIZE=%q\n' "$OLD_CTX"
   printf 'API_KEY=%q\n' "$OLD_API_KEY"
   printf 'EXTRA_ARGS=%q\n' "$OLD_EXTRA"
+  printf 'CONTROL_ENABLE=%q\n' "$CONTROL"
+  printf 'CONTROL_PORT=%q\n' "$CONTROL_PORT"
+  printf 'CONTROL_TOKEN=%q\n' "$CONTROL_TOKEN"
 } >"$CONFIG"
 chmod 600 "$CONFIG"
 c_ok "$CONFIG"
 
-chmod +x "$ROOT/scripts/run-server.sh" "$ROOT/bin/llama-lokal" "$ROOT/uninstall.sh"
+chmod +x "$ROOT/scripts/run-server.sh" "$ROOT/scripts/control-api.py" "$ROOT/bin/llama-lokal" "$ROOT/uninstall.sh"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$ROOT/bin/llama-lokal" "$HOME/.local/bin/llama-lokal"
 c_ok "perintah llama-lokal → ~/.local/bin/llama-lokal"
@@ -326,12 +363,39 @@ else
   fi
 fi
 
+# ---------------------------------------------------------------- kontrol jarak jauh
+step "6b. Service kontrol jarak jauh"
+USER_UNIT_DIR="$HOME/.config/systemd/user"
+if [[ $CONTROL == 1 ]]; then
+  mkdir -p "$USER_UNIT_DIR"
+  sed -e "s|@ROOT@|$ROOT|g" "$ROOT/systemd/llama-control.service.template" >"$USER_UNIT_DIR/llama-control.service"
+  systemctl --user daemon-reload
+  systemctl --user enable llama-control >/dev/null 2>&1
+  systemctl --user restart llama-control
+  c_ok "service user llama-control aktif (port $CONTROL_PORT)"
+  if [[ $(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null) != yes ]]; then
+    c_warn "service user hanya jalan saat kamu login; agar nyala saat boot:"
+    if confirm "Jalankan: sudo loginctl enable-linger $(id -un)?" y; then
+      sudo loginctl enable-linger "$(id -un)" && c_ok "linger aktif: llama-control nyala saat boot"
+    fi
+  fi
+elif [[ -f $USER_UNIT_DIR/llama-control.service ]]; then
+  systemctl --user disable --now llama-control >/dev/null 2>&1 || true
+  rm -f "$USER_UNIT_DIR/llama-control.service"
+  systemctl --user daemon-reload
+  c_ok "service llama-control dimatikan & dihapus"
+fi
+
 # ---------------------------------------------------------------- tailscale
 step "7. Akses jaringan ($ACCESS)"
 if [[ $TAILSCALE == 1 ]]; then
   ts_cmd=(tailscale serve --bg --tcp "$PORT" "tcp://127.0.0.1:$PORT")
   if "${ts_cmd[@]}" >/dev/null 2>&1 || sudo "${ts_cmd[@]}" >/dev/null; then
     c_ok "port $PORT diteruskan ke Tailscale (hanya perangkat di tailnet, tidak lewat Funnel/internet)"
+    if [[ $CONTROL == 1 ]]; then
+      tc=(tailscale serve --bg --tcp "$CONTROL_PORT" "tcp://127.0.0.1:$CONTROL_PORT")
+      "${tc[@]}" >/dev/null 2>&1 || sudo "${tc[@]}" >/dev/null || c_warn "gagal meneruskan port kontrol $CONTROL_PORT"
+    fi
   else
     c_warn "gagal menjalankan: ${ts_cmd[*]}"
   fi
@@ -361,9 +425,14 @@ else
   "$ROOT/bin/llama-lokal" url
 fi
 
+if [[ $CONTROL == 1 ]]; then
+  echo
+  "$ROOT/bin/llama-lokal" token || true
+fi
+
 cat <<EOF
 
 Selesai. Perintah:
-  llama-lokal status | start | stop | restart | logs | models | url
+  llama-lokal status | start | stop | restart | logs | models | url | token
 Ubah setelan di $CONFIG lalu: llama-lokal restart
 EOF

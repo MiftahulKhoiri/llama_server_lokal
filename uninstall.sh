@@ -40,9 +40,18 @@ if [[ -f $UNIT ]] && grep -q "$MARKER" "$UNIT"; then
   fi
 fi
 
+# service user kontrol jarak jauh
+if [[ -f $HOME/.config/systemd/user/llama-control.service ]]; then
+  systemctl --user disable --now llama-control >/dev/null 2>&1 || true
+  rm -f "$HOME/.config/systemd/user/llama-control.service"
+  systemctl --user daemon-reload || true
+  echo "✔ service llama-control dihapus"
+fi
+
 # penerusan Tailscale
 if [[ $TAILSCALE == 1 ]] && command -v tailscale >/dev/null; then
   tailscale serve --tcp "$PORT" off >/dev/null 2>&1 || sudo tailscale serve --tcp "$PORT" off >/dev/null 2>&1 || true
+  tailscale serve --tcp "${CONTROL_PORT:-$((PORT + 1))}" off >/dev/null 2>&1 || true
   echo "✔ penerusan Tailscale port $PORT dimatikan"
 fi
 

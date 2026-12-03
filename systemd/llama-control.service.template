@@ -1,0 +1,17 @@
+# Dibuat oleh Llama_server_lokal (install.sh) — service USER (tanpa sudo):
+#   systemctl --user status llama-control
+# Ubah @ROOT@/config.env lalu jalankan `llama-lokal restart`.
+[Unit]
+Description=Kontrol jarak jauh llama-server (Llama_server_lokal)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+ExecStart=/usr/bin/env python3 @ROOT@/scripts/control-api.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

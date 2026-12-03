@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kendali llama-server lokal: start | stop | restart | status | logs | models | url
+# Kendali llama-server lokal: start | stop | restart | status | logs | models | url | token
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
@@ -25,7 +25,16 @@ if [[ -n ${API_KEY:-} ]]; then
   auth_header=(-H "Authorization: Bearer $API_KEY")
 fi
 
+CONTROL_PORT=${CONTROL_PORT:-$((PORT + 1))}
+CONTROL_UNIT=llama-control
+
 health() { curl -fsS -m 3 "$BASE/health" >/dev/null 2>&1; }
+control_on() { [[ ${CONTROL_ENABLE:-0} == 1 ]]; }
+control_restart() {
+  if control_on && systemctl --user cat "$CONTROL_UNIT" >/dev/null 2>&1; then
+    systemctl --user restart "$CONTROL_UNIT" || true
+  fi
+}
 
 wait_ready() {
   local i
@@ -112,6 +121,14 @@ cmd_status() {
     echo "Proses    : tidak berjalan"
   fi
   if health; then echo "Health    : OK"; else echo "Health    : tidak menjawab"; fi
+  if control_on; then
+    local cst
+    cst=$(systemctl --user is-active "$CONTROL_UNIT" 2>/dev/null || true)
+    if curl -fsS -m 3 "http://127.0.0.1:$CONTROL_PORT/health" >/dev/null 2>&1; then cst="$cst, menjawab"; fi
+    echo "Kontrol   : ${cst:-tidak terpasang} (port $CONTROL_PORT; alamat & token: llama-lokal token)"
+  else
+    echo "Kontrol   : mati (CONTROL_ENABLE=0)"
+  fi
   echo "Model dir : ${MODELS_DIR:-?}"
   cmd_url
 }
@@ -158,6 +175,32 @@ cmd_url() {
   return 0
 }
 
+cmd_token() {
+  if ! control_on; then
+    echo "Kontrol jarak jauh mati. Aktifkan: jalankan ulang ./install.sh (jawab y untuk kontrol jarak jauh)." >&2
+    exit 1
+  fi
+  if [[ -z ${CONTROL_TOKEN:-} ]]; then
+    echo "CONTROL_TOKEN kosong. Jalankan ulang ./install.sh untuk membuat token." >&2
+    exit 1
+  fi
+  echo "Isi di Coding_server: AI Pengaturan → AI Agent → Konteks model → Hubungkan kontrol jarak jauh"
+  echo
+  local shown=0 lan ip
+  if [[ ${HOST:-} == 0.0.0.0 ]]; then
+    for lan in $(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(tailscale|docker|br-|veth)/ {split($4, a, "/"); print a[1]}'); do
+      echo "URL (LAN)       : http://$lan:$CONTROL_PORT"
+      shown=1
+    done
+  fi
+  if command -v tailscale >/dev/null && [[ ${TAILSCALE:-0} == 1 || ${HOST:-} == 0.0.0.0 ]]; then
+    ip=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    [[ -n $ip ]] && { echo "URL (Tailscale) : http://$ip:$CONTROL_PORT"; shown=1; }
+  fi
+  [[ $shown == 0 ]] && echo "URL (lokal)     : http://127.0.0.1:$CONTROL_PORT"
+  echo "Token           : $CONTROL_TOKEN"
+}
+
 usage() {
   cat <<EOF
 Pemakaian: llama-lokal <perintah>
@@ -168,6 +211,7 @@ Pemakaian: llama-lokal <perintah>
   logs          ikuti log server
   models        daftar model di folder model beserta statusnya
   url           alamat lokal & Tailscale
+  token         alamat & token kontrol jarak jauh (untuk Coding_server di mesin lain)
 EOF
 }
 
@@ -175,6 +219,7 @@ case ${1:-} in
   start) shift; cmd_start "$@" ;;
   stop) cmd_stop ;;
   restart)
+    control_restart
     if [[ $MODE == auto ]]; then
       sudo systemctl restart "$SERVICE"
       wait_ready 60 && echo "Siap: $BASE" || { echo "Belum siap, lihat: llama-lokal logs" >&2; exit 1; }
@@ -187,6 +232,7 @@ case ${1:-} in
   logs) cmd_logs ;;
   models) cmd_models ;;
   url) cmd_url ;;
+  token) cmd_token ;;
   -h | --help | help | "") usage ;;
   *) usage; exit 1 ;;
 esac

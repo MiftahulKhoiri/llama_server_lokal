@@ -33,6 +33,34 @@ Pi sendiri ───────────────────▶ 127.0.0.
   di perangkat yang mendukung mDNS bisa juga memakai `http://raspberrypi.local:8080`.
 - `--models-max 1`: memuat model lain otomatis melepas model sebelumnya, supaya RAM aman.
 
+## Kontrol jarak jauh (untuk Coding_server di mesin lain)
+
+Bila llama-server ini dipakai aplikasi di **mesin lain** — mis. Pi 5 khusus llama-server dan Coding_server di
+Pi 3 — aplikasi itu tidak bisa menulis file preset di Pi ini. Service user **`llama-control`**
+(`scripts/control-api.py`, hanya pustaka standar Python) menjembataninya:
+
+```
+Coding_server (Pi 3) ── PUT /preset + token ──▶ llama-control :8081 (Pi 5)
+                                                 ├─ tulis MODELS_PRESET (~/models/coding_server_presets.ini)
+                                                 └─ GET /models?reload=1 → llama-server membaca ulang, tanpa restart
+```
+
+- Diaktifkan saat `./install.sh` (pertanyaan **Kontrol jarak jauh**, atau `--control` / `--no-control`).
+  Bila belum ada file preset, dibuat `$MODELS_DIR/coding_server_presets.ini`.
+- Port `CONTROL_PORT` (bawaan port llama-server + 1 = **8081**), host sama dengan llama-server (`HOST`).
+- Wajib token (`CONTROL_TOKEN`, dibuat otomatis). Lihat alamat & token: **`llama-lokal token`**, lalu isi di
+  Coding_server: *AI Pengaturan → AI Agent → Konteks model → 🔗 Hubungkan*.
+- Token hanya bisa mengubah **ukuran konteks** (kunci `c` / `ctx-size` di preset); kunci lain ditolak.
+- Service user (tanpa sudo): `systemctl --user status llama-control`. Agar nyala saat boot tanpa login,
+  installer menawarkan `sudo loginctl enable-linger $USER`.
+- `CTX_SIZE` di `config.env` harus kosong: argumen `-c` mengalahkan preset (diagnosis tampil di Coding_server).
+
+| Endpoint | Token | Fungsi |
+|---|---|---|
+| `GET /health` | – | `{"ok": true}` |
+| `GET /preset` | ✔ | isi preset + diagnosis (router memakai preset? `-c` mengalahkan?) |
+| `PUT /preset` `{"content": "…"}` | ✔ | tulis preset lalu router membaca ulang |
+
 ## Instalasi
 
 Butuh: Raspberry Pi OS / Debian / Ubuntu dan `sudo`. Tailscale opsional (wajib untuk akses 2).
